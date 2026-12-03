@@ -11,6 +11,11 @@ All official releases can be found on this repository's [releases page](https://
 
 ## Mediation 5
 
+### 5.4.22.0.1
+- Migrated to the current Unity Ads public APIs (`UnityAds.initialize` with a configuration, `UADSInterstitialAd`, `UADSRewardedAd`, `UADSBannerAd`). The adapter no longer uses any API that Unity Ads 5.0 removes, and still depends on UnityAds 4.22.0.
+- Privacy now uses `UnityAds.setUserConsent`, `setUserOptOut` and `setNonBehavioral` instead of `UADSMetaData`. The under-age signal maps to `setNonBehavioral`; `privacy.useroveragelimit` has no equivalent in the new API.
+- `UnityAdsAdapterConfiguration.debugMode` now sets the Unity Ads log level at initialization, so it only takes effect if set before Unity Ads initializes.
+
 ### 5.4.22.0.0
 - This version of the adapter has been certified with UnityAds 4.22.0.
 
