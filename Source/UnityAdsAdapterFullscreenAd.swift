@@ -9,8 +9,15 @@ import UnityAds
 
 /// The Chartboost Mediation Unity Ads adapter fullscreen ad.
 final class UnityAdsAdapterFullscreenAd: UnityAdsAdapterAd, PartnerFullscreenAd {
-    /// A unique identifier passed in Unity Ads load and show calls to identify the payload
-    private let payloadIdentifier = UUID().uuidString
+    /// The loaded Unity Ads interstitial ad, if this ad is an interstitial.
+    private var interstitialAd: UADSInterstitialAd?
+
+    /// The loaded Unity Ads rewarded ad, if this ad is a rewarded ad.
+    private var rewardedAd: UADSRewardedAd?
+
+    /// The delegates receiving Unity Ads show callbacks. Created on show and kept for the lifetime of the ad.
+    private var interstitialShowDelegate: InterstitialShowForwarder?
+    private var rewardedShowDelegate: RewardedShowForwarder?
 
     /// Loads an ad.
     /// - parameter viewController: The view controller on which the ad will be presented on. Needed on load for some banners.
@@ -18,20 +25,28 @@ final class UnityAdsAdapterFullscreenAd: UnityAdsAdapterAd, PartnerFullscreenAd 
     func load(with viewController: UIViewController?, completion: @escaping (Error?) -> Void) {
         log(.loadStarted)
 
-        // Generate the Unity Ads load options with the adm
-        guard let options = UADSLoadOptions() else {
-            let error = error(.loadFailureAborted, description: "Failed to create Unity Ads UADSLoadOptions")
-            log(.loadFailed(error))
-            completion(error)
-            return
-        }
+        // Generate the Unity Ads load configuration with the adm
+        var builder = UADSLoadConfigurationBuilder(placementId: request.partnerPlacement)
+            .with(mediationInfo: UnityAdsAdapter.mediationInfo)
         if let adm = request.adm {
-            options.objectId = payloadIdentifier
-            options.adMarkup = adm
+            builder = builder.with(adMarkup: adm)
         }
+        let configuration = builder.build()
+
         // Load
         loadCompletion = completion
-        UnityAds.load(request.partnerPlacement, options: options, loadDelegate: self)
+        switch request.format {
+        case PartnerAdFormats.rewarded:
+            UADSRewardedAd.load(configuration) { [weak self] ad, unityError in
+                self?.rewardedAd = ad
+                self?.handleLoadResult(unityError)
+            }
+        default:
+            UADSInterstitialAd.load(configuration) { [weak self] ad, unityError in
+                self?.interstitialAd = ad
+                self?.handleLoadResult(unityError)
+            }
+        }
     }
 
     /// Shows a loaded ad.
@@ -41,70 +56,127 @@ final class UnityAdsAdapterFullscreenAd: UnityAdsAdapterAd, PartnerFullscreenAd 
     func show(with viewController: UIViewController, completion: @escaping (Error?) -> Void) {
         log(.showStarted)
 
-        // Generate the Unity Ads show options
-        guard let options = UADSShowOptions() else {
-            let error = error(.showFailureUnknown, description: "Failed to create Unity Ads UADSShowOptions")
-            log(.showFailed(error))
-            completion(error)
-            return
-        }
-        if request.adm != nil {
-            options.objectId = payloadIdentifier
-        }
+        let configuration = UADSShowConfigurationBuilder()
+            .with(viewController: viewController)
+            .build()
 
         // Show
         showCompletion = completion
-        UnityAds.show(viewController, placementId: request.partnerPlacement, options: options, showDelegate: self)
+        if request.format == PartnerAdFormats.rewarded, let rewardedAd {
+            let delegate = RewardedShowForwarder(ad: self)
+            rewardedShowDelegate = delegate
+            rewardedAd.show(configuration, delegate: delegate)
+        } else if let interstitialAd {
+            let delegate = InterstitialShowForwarder(ad: self)
+            interstitialShowDelegate = delegate
+            interstitialAd.show(configuration, delegate: delegate)
+        } else {
+            let error = error(.showFailureAdNotReady)
+            log(.showFailed(error))
+            showCompletion = nil
+            completion(error)
+        }
     }
-}
 
-extension UnityAdsAdapterFullscreenAd: UnityAdsLoadDelegate {
-    func unityAdsAdLoaded(_ placementId: String) {
-        // Report load success
-        log(.loadSucceeded)
-        loadCompletion?(nil) ?? log(.loadResultIgnored)
+    private func handleLoadResult(_ unityError: UnityAdsError?) {
+        if let unityError {
+            // Report load failure
+            let error = partnerError(unityError.code, description: unityError.message)
+            log(.loadFailed(error))
+            loadCompletion?(error) ?? log(.loadResultIgnored)
+        } else {
+            // Report load success
+            log(.loadSucceeded)
+            loadCompletion?(nil) ?? log(.loadResultIgnored)
+        }
         loadCompletion = nil
     }
 
-    func unityAdsAdFailed(toLoad placementId: String, withError errorCode: UnityAdsLoadError, withMessage message: String) {
-        // Report load failure
-        let error = partnerError(errorCode.rawValue, description: message)
-        log(.loadFailed(error))
-        loadCompletion?(error) ?? log(.loadResultIgnored)
-        loadCompletion = nil
-    }
-}
-
-extension UnityAdsAdapterFullscreenAd: UnityAdsShowDelegate {
-    func unityAdsShowStart(_ placementId: String) {
+    fileprivate func handleShowStart() {
         // Report show success
         log(.showSucceeded)
         showCompletion?(nil) ?? log(.showResultIgnored)
         showCompletion = nil
     }
 
-    func unityAdsShowFailed(_ placementId: String, withError errorCode: UnityAdsShowError, withMessage message: String) {
+    fileprivate func handleShowFailure(_ unityError: UnityAdsError) {
         // Report show failure
-        let error = partnerError(errorCode.rawValue, description: message)
+        let error = partnerError(unityError.code, description: unityError.message)
         log(.showFailed(error))
         showCompletion?(error) ?? log(.showResultIgnored)
         showCompletion = nil
     }
 
-    func unityAdsShowComplete(_ placementId: String, withFinish state: UnityAdsShowCompletionState) {
-        // Report reward if show completed without skipping on a rewarded ad
-        if request.format == PartnerAdFormats.rewarded && state == .showCompletionStateCompleted {
-            log(.didReward)
-            delegate?.didReward(self) ?? log(.delegateUnavailable)
-        }
+    fileprivate func handleShowClick() {
+        // Report click
+        log(.didClick(error: nil))
+        delegate?.didClick(self) ?? log(.delegateUnavailable)
+    }
+
+    fileprivate func handleReward() {
+        // Report reward
+        log(.didReward)
+        delegate?.didReward(self) ?? log(.delegateUnavailable)
+    }
+
+    fileprivate func handleShowComplete() {
         // Report dismiss
         log(.didDismiss(error: nil))
         delegate?.didDismiss(self, error: nil) ?? log(.delegateUnavailable)
     }
+}
 
-    func unityAdsShowClick(_ placementId: String) {
-        // Report click
-        log(.didClick(error: nil))
-        delegate?.didClick(self) ?? log(.delegateUnavailable)
+/// Forwards Unity Ads interstitial show callbacks to the adapter ad.
+/// Interstitial and rewarded delegates need separate objects because their Objective-C selectors are identical.
+private final class InterstitialShowForwarder: NSObject, UADSInterstitialShowDelegate {
+    private weak var ad: UnityAdsAdapterFullscreenAd?
+
+    init(ad: UnityAdsAdapterFullscreenAd) {
+        self.ad = ad
+    }
+
+    func showDidStart(_ unityAd: UADSInterstitialAd) {
+        ad?.handleShowStart()
+    }
+
+    func showDidClick(_ unityAd: UADSInterstitialAd) {
+        ad?.handleShowClick()
+    }
+
+    func showDidComplete(_ unityAd: UADSInterstitialAd, with finishState: UADSShowFinishState) {
+        ad?.handleShowComplete()
+    }
+
+    func showDidFail(_ unityAd: UADSInterstitialAd, error: UnityAdsError) {
+        ad?.handleShowFailure(error)
+    }
+}
+
+/// Forwards Unity Ads rewarded show callbacks to the adapter ad.
+private final class RewardedShowForwarder: NSObject, UADSRewardedShowDelegate {
+    private weak var ad: UnityAdsAdapterFullscreenAd?
+
+    init(ad: UnityAdsAdapterFullscreenAd) {
+        self.ad = ad
+    }
+
+    func showDidStart(_ unityAd: UADSRewardedAd) {
+        ad?.handleShowStart()
+    }
+
+    func showDidClick(_ unityAd: UADSRewardedAd) {
+        ad?.handleShowClick()
+    }
+
+    func showDidReceiveReward(_ unityAd: UADSRewardedAd) {
+        ad?.handleReward()
+    }
+
+    func showDidComplete(_ unityAd: UADSRewardedAd, with finishState: UADSShowFinishState) {
+        ad?.handleShowComplete()
+    }
+
+    func showDidFail(_ unityAd: UADSRewardedAd, error: UnityAdsError) {
+        ad?.handleShowFailure(error)
     }
 }

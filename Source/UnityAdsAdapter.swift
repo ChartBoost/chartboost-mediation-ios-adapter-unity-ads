@@ -42,20 +42,21 @@ final class UnityAdsAdapter: NSObject, PartnerAdapter {
             return
         }
 
-        // Set mediation metadata
-        let metaData = UADSMediationMetaData()
-        metaData.setName("Chartboost")
-        metaData.setVersion(ChartboostMediation.sdkVersion)
-        metaData.set(.adapterVersionKey, value: self.configuration.adapterVersion)
-        metaData.commit()
-
         // Apply initial consents
         setConsents(configuration.consents, modifiedKeys: Set(configuration.consents.keys))
         setIsUserUnderage(configuration.isUserUnderage)
 
         // Initialize Unity Ads
         setUpCompletion = completion
-        UnityAds.initialize(gameID, testMode: false, initializationDelegate: self)
+        var builder = UADSInitializationConfigurationBuilder(gameId: gameID)
+            .with(testMode: false)
+            .with(mediationInfo: Self.mediationInfo)
+        if UnityAdsAdapterConfiguration.debugMode {
+            builder = builder.with(logLevel: .debug)
+        }
+        UnityAds.initialize(builder.build()) { [weak self] error in
+            self?.handleInitializationResult(error)
+        }
     }
 
     /// Fetches bidding tokens needed for the partner to participate in an auction.
@@ -79,13 +80,15 @@ final class UnityAdsAdapter: NSObject, PartnerAdapter {
         }
         // See https://docs.unity.com/ads/en/manual/GDPRCompliance
         // Ignore if the consent status has been directly set by publisher via the configuration class.
-        let metadata = UADSMetaData()
+        var updates: [String: Bool] = [:]
         if !UnityAdsAdapterConfiguration.isGDPRConsentOverridden {
             switch consents[configuration.partnerID] ?? consents[ConsentKeys.gdprConsentGiven] {
             case ConsentValues.granted:
-                metadata.set(.gdprConsentKey, value: true)
+                UnityAds.setUserConsent(true)
+                updates["userConsent"] = true
             case ConsentValues.denied:
-                metadata.set(.gdprConsentKey, value: false)
+                UnityAds.setUserConsent(false)
+                updates["userConsent"] = false
             default:
                 break   // do nothing
             }
@@ -96,28 +99,25 @@ final class UnityAdsAdapter: NSObject, PartnerAdapter {
         if !UnityAdsAdapterConfiguration.isPrivacyConsentOverridden {
             switch consents[ConsentKeys.ccpaOptIn] {
             case ConsentValues.granted:
-                metadata.set(.privacyConsentKey, value: true)
+                UnityAds.setUserOptOut(false)
+                updates["userOptOut"] = false
             case ConsentValues.denied:
-                metadata.set(.privacyConsentKey, value: false)
+                UnityAds.setUserOptOut(true)
+                updates["userOptOut"] = true
             default:
                 break   // do nothing
             }
         }
 
-        metadata.commit()
-        log(.privacyUpdated(setting: "UADSMetaData", value: metadata.storageContents))
+        log(.privacyUpdated(setting: "UnityAds", value: updates))
     }
 
     /// Indicates that the user is underage signal has changed.
     /// - parameter isUserUnderage: `true` if the user is underage as determined by the publisher, `false` otherwise.
     func setIsUserUnderage(_ isUserUnderage: Bool) {
         // See https://docs.unity.com/ads/en/manual/COPPACompliance
-        let value = !isUserUnderage  // Child-directed means the user is not over the age limit.
-        let key = String.userOverAgeLimitKey
-        let ageGateMetaData = UADSMetaData()
-        ageGateMetaData.set(key, value: value)
-        ageGateMetaData.commit()
-        log(.privacyUpdated(setting: "UADSMetaData", value: [key: value]))
+        UnityAds.setNonBehavioral(isUserUnderage)
+        log(.privacyUpdated(setting: "UnityAds", value: ["nonBehavioral": isUserUnderage]))
     }
 
     /// Creates a new banner ad object in charge of communicating with a single partner SDK ad instance.
@@ -170,17 +170,12 @@ final class UnityAdsAdapter: NSObject, PartnerAdapter {
     /// Only implement if the partner SDK provides its own list of error codes that can be mapped to Chartboost Mediation's.
     /// If some case cannot be mapped return `nil` to let Chartboost Mediation choose a default error code.
     func mapSetUpError(_ error: Error) -> ChartboostMediationError.Code? {
-        guard let code = UnityAdsInitializationError(rawValue: (error as NSError).code) else {
-            return nil
-        }
-        switch code {
-        case .initializationErrorInternalError:
+        switch (error as NSError).code {
+        case UnityAdsErrorCode.initUnknown, UnityAdsErrorCode.initProto, UnityAdsErrorCode.initInternalSystem:
             return .initializationFailureUnknown
-        case .initializationErrorInvalidArgument:
+        case UnityAdsErrorCode.initNotFound, UnityAdsErrorCode.initMismatchedPlatform:
             return .initializationFailureInvalidCredentials
-        case .initializationErrorAdBlockerDetected:
-            return .initializationFailureAdBlockerDetected
-        @unknown default:
+        default:
             return nil
         }
     }
@@ -192,42 +187,19 @@ final class UnityAdsAdapter: NSObject, PartnerAdapter {
     /// Only implement if the partner SDK provides its own list of error codes that can be mapped to Chartboost Mediation's.
     /// If some case cannot be mapped return `nil` to let Chartboost Mediation choose a default error code.
     func mapLoadError(_ error: Error) -> ChartboostMediationError.Code? {
-        if let error = error as? UADSBannerError {
-            // Banner error code
-            guard let code = UADSBannerErrorCode(rawValue: error.code) else {
-                return nil
-            }
-            switch code {
-            case .codeUnknown, .codeNativeError, .codeWebViewError:
-                return .loadFailureUnknown
-            case .codeNoFillError:
-                return .loadFailureNoFill
-            case .initializeFailed:
-                return .loadFailurePartnerNotInitialized
-            case .invalidArgument:
-                return .loadFailureInvalidAdRequest
-            @unknown default:
-                return nil
-            }
-        } else {
-            // Full-screen ad error code
-            guard let code = UnityAdsLoadError(rawValue: (error as NSError).code) else {
-                return nil
-            }
-            switch code {
-            case .initializeFailed:
-                return .loadFailurePartnerNotInitialized
-            case .internal:
-                return .loadFailureUnknown
-            case .invalidArgument:
-                return .loadFailureInvalidAdRequest
-            case .noFill:
-                return .loadFailureNoFill
-            case .timeout:
-                return .loadFailureTimeout
-            @unknown default:
-                return nil
-            }
+        switch (error as NSError).code {
+        case UnityAdsErrorCode.loadNotInitialized:
+            return .loadFailurePartnerNotInitialized
+        case UnityAdsErrorCode.loadProto, UnityAdsErrorCode.loadAdviewer:
+            return .loadFailureUnknown
+        case UnityAdsErrorCode.loadPlacementNotFound, UnityAdsErrorCode.loadUnsupportedPlacement:
+            return .loadFailureInvalidPartnerPlacement
+        case UnityAdsErrorCode.loadNoFill:
+            return .loadFailureNoFill
+        case UnityAdsErrorCode.timeout:
+            return .loadFailureTimeout
+        default:
+            return nil
         }
     }
 
@@ -238,47 +210,62 @@ final class UnityAdsAdapter: NSObject, PartnerAdapter {
     /// Only implement if the partner SDK provides its own list of error codes that can be mapped to Chartboost Mediation's.
     /// If some case cannot be mapped return `nil` to let Chartboost Mediation choose a default error code.
     func mapShowError(_ error: Error) -> ChartboostMediationError.Code? {
-        guard let code = UnityAdsShowError(rawValue: (error as NSError).code) else {
-            return nil
-        }
-        switch code {
-        case .showErrorNotInitialized:
-            return .showFailureNotInitialized
-        case .showErrorNotReady:
+        switch (error as NSError).code {
+        case UnityAdsErrorCode.showExpired:
             return .showFailureAdNotReady
-        case .showErrorVideoPlayerError:
-            return .showFailureVideoPlayerError
-        case .showErrorInvalidArgument:
-            return .showFailureUnknown
-        case .showErrorNoConnection:
-            return .showFailureNoConnectivity
-        case .showErrorAlreadyShowing:
+        case UnityAdsErrorCode.showAlreadyShowing:
             return .showFailureShowInProgress
-        case .showErrorInternalError:
+        case UnityAdsErrorCode.showInternal:
             return .showFailureUnknown
-        case .showErrorTimeout:
+        case UnityAdsErrorCode.timeout:
             return .showFailureTimeout
-        @unknown default:
+        default:
             return nil
         }
+    }
+
+    /// Handles the Unity Ads initialization result and reports it to the setUp completion.
+    private func handleInitializationResult(_ unityError: UnityAdsError?) {
+        if let unityError {
+            let error = partnerError(unityError.code, description: unityError.message)
+            log(.setUpFailed(error))
+            setUpCompletion?(.failure(error)) ?? log(.delegateCallIgnored)
+        } else {
+            log(.setUpSucceded)
+            setUpCompletion?(.success([:])) ?? log(.delegateCallIgnored)
+        }
+        setUpCompletion = nil
     }
 }
 
-extension UnityAdsAdapter: UnityAdsInitializationDelegate {
-    func initializationComplete() {
-        // Report initialization success
-        log(.setUpSucceded)
-        setUpCompletion?(.success([:])) ?? log(.delegateCallIgnored)
-        setUpCompletion = nil
+extension UnityAdsAdapter {
+    /// The mediation info reported to Unity Ads on initialization, bidding and ad loads.
+    static var mediationInfo: UADSMediationInfo {
+        UADSMediationInfo(
+            name: "Chartboost",
+            version: ChartboostMediation.sdkVersion,
+            adapterVersion: UnityAdsAdapterConfiguration.adapterVersion
+        )
     }
+}
 
-    func initializationFailed(_ errorCode: UnityAdsInitializationError, withMessage message: String) {
-        // Report initialization failure
-        let error = partnerError(errorCode.rawValue, description: message)
-        log(.setUpFailed(error))
-        setUpCompletion?(.failure(error)) ?? log(.delegateCallIgnored)
-        setUpCompletion = nil
-    }
+/// Unity Ads public error codes. They are plain integers on the Unity Ads public API.
+enum UnityAdsErrorCode {
+    static let timeout = 2
+    static let initUnknown = 52_000
+    static let initNotFound = 52_001
+    static let initMismatchedPlatform = 52_002
+    static let initProto = 52_003
+    static let initInternalSystem = 52_004
+    static let loadNoFill = 52_100
+    static let loadNotInitialized = 52_101
+    static let loadPlacementNotFound = 52_102
+    static let loadProto = 52_103
+    static let loadUnsupportedPlacement = 52_104
+    static let loadAdviewer = 52_107
+    static let showExpired = 52_200
+    static let showAlreadyShowing = 52_201
+    static let showInternal = 52_202
 }
 
 /// Convenience extension to access Unity Ads credentials from the configuration.
@@ -289,12 +276,4 @@ extension PartnerConfiguration {
 extension String {
     /// Unity Ads game ID credentials key.
     fileprivate static let gameIDKey = "game_id"
-    /// Unity Ads metadata adapter version key.
-    fileprivate static let adapterVersionKey = "adapter_version"
-    /// Unity Ads privacy userOverAgeLimit key.
-    fileprivate static let userOverAgeLimitKey = "privacy.useroveragelimit"
-    /// Unity Ads privacy GDPR consent key.
-    fileprivate static let gdprConsentKey = "gdpr.consent"
-    /// Unity Ads privacy consent key.
-    fileprivate static let privacyConsentKey = "privacy.consent"
 }

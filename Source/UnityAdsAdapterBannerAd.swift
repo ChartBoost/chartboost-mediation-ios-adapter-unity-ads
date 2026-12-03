@@ -15,6 +15,9 @@ final class UnityAdsAdapterBannerAd: UnityAdsAdapterAd, PartnerBannerAd {
     /// The loaded partner ad banner size.
     var size: PartnerBannerSize?
 
+    /// The loaded Unity Ads banner ad. Kept so that Unity Ads callbacks keep reaching this ad.
+    private var bannerAd: UADSBannerAd?
+
     /// Loads an ad.
     /// - parameter viewController: The view controller on which the ad will be presented on. Needed on load for some banners.
     /// - parameter completion: Closure to be performed once the ad has been loaded.
@@ -34,45 +37,54 @@ final class UnityAdsAdapterBannerAd: UnityAdsAdapterAd, PartnerBannerAd {
         // Save completion for later
         loadCompletion = completion
 
-        // Create the banner
-        let banner = UADSBannerView(placementId: request.partnerPlacement, size: loadedSize)
-        banner.delegate = self
-        view = banner
+        // Create the banner configuration
+        var builder = UADSBannerLoadConfigurationBuilder(
+            placementId: request.partnerPlacement,
+            bannerSize: loadedSize,
+            delegate: self
+        )
+        .with(mediationInfo: UnityAdsAdapter.mediationInfo)
+        if let adm = request.adm {
+            builder = builder.with(adMarkup: adm)
+        }
 
         // Load it
-        banner.load()
+        UADSBannerAd.load(builder.build()) { [weak self] banner, unityError in
+            guard let self else { return }
+            if let banner {
+                self.bannerAd = banner
+                self.view = banner.view
+            }
+            if let unityError {
+                // Report load failure
+                let error = self.partnerError(unityError.code, description: unityError.message)
+                self.log(.loadFailed(error))
+                self.loadCompletion?(error) ?? self.log(.loadResultIgnored)
+            } else {
+                // Report load success
+                self.log(.loadSucceeded)
+                self.loadCompletion?(nil) ?? self.log(.loadResultIgnored)
+            }
+            self.loadCompletion = nil
+        }
     }
 }
 
-extension UnityAdsAdapterBannerAd: UADSBannerViewDelegate {
-    func bannerViewDidLoad(_ bannerView: UADSBannerView?) {
-        // Report load success
-        log(.loadSucceeded)
-        loadCompletion?(nil) ?? log(.loadResultIgnored)
-        loadCompletion = nil
-    }
-
-    func bannerViewDidShow(_ bannerView: UADSBannerView!) {
+extension UnityAdsAdapterBannerAd: UADSBannerAdDelegate {
+    func bannerImpression(_ banner: UADSBannerAd) {
         // Report show success
         log(.showSucceeded)
         delegate?.didTrackImpression(self) ?? log(.delegateUnavailable)
     }
 
-    func bannerViewDidError(_ bannerView: UADSBannerView?, error: UADSBannerError?) {
-        // Report load failure
-        let error = error ?? self.error(.loadFailureUnknown)
-        log(.loadFailed(error))
-        loadCompletion?(error) ?? log(.loadResultIgnored)
-        loadCompletion = nil
-    }
-
-    func bannerViewDidClick(_ bannerView: UADSBannerView?) {
+    func bannerDidClick(_ banner: UADSBannerAd) {
         // Report click
         log(.didClick(error: nil))
         delegate?.didClick(self) ?? log(.delegateUnavailable)
     }
 
-    func bannerViewDidLeaveApplication(_ bannerView: UADSBannerView!) {
-        log(.delegateCallIgnored)
+    func bannerDidFailShow(_ banner: UADSBannerAd, error: UnityAdsError) {
+        // There is no matching Chartboost Mediation callback for a banner show failure after load.
+        log(.showFailed(partnerError(error.code, description: error.message)))
     }
 }

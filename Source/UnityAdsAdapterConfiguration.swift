@@ -18,7 +18,7 @@ import UnityAds
     /// last digit is the adapter's build version, and intermediate digits are the partner SDK's version.
     /// Format: `<Chartboost Mediation major version>.<Partner major version>.<Partner minor version>.<Partner patch version>.
     /// <Partner build version>.<Adapter build version>` where `.<Partner build version>` is optional.
-    @objc public static let adapterVersion = "5.4.22.0.0"
+    @objc public static let adapterVersion = "5.4.22.0.1"
 
     /// The partner's unique identifier.
     @objc public static let partnerID = "unity"
@@ -27,14 +27,11 @@ import UnityAds
     @objc public static let partnerDisplayName = "Unity Ads"
 
     /// Flag that can optionally be set to enable the partner's debug mode.
-    /// Disabled by default.
-    @objc public static var debugMode: Bool {
-        get {
-            UnityAds.getDebugMode()
-        }
-        set {
-            UnityAds.setDebugMode(newValue)
-            log("Test mode set to \(newValue)")
+    /// Disabled by default. Unity Ads applies it as the log level when it initializes, so it only takes effect if it is set before
+    /// the adapter sets Unity Ads up.
+    @objc public static var debugMode: Bool = false {
+        didSet {
+            log("Debug mode set to \(debugMode)")
         }
     }
 
@@ -43,9 +40,7 @@ import UnityAds
     @objc public static func setGDPRConsentOverride(_ consent: Bool) {
         isGDPRConsentOverridden = true
         // See https://docs.unity.com/ads/en/manual/GDPRCompliance
-        let metadata = UADSMetaData()
-        metadata.set("gdpr.consent", value: consent)
-        metadata.commit()
+        UnityAds.setUserConsent(consent)
         log("GDPR consent override set to \(consent)")
     }
 
@@ -54,9 +49,8 @@ import UnityAds
     @objc public static func setPrivacyConsentOverride(_ consent: Bool) {
         isPrivacyConsentOverridden = true
         // See https://docs.unity.com/ads/en/manual/CCPACompliance
-        let metadata = UADSMetaData()
-        metadata.set("privacy.consent", value: consent)
-        metadata.commit()
+        // The override keeps the legacy meaning of `privacy.consent`: true means the user opted in, so Unity Ads gets the opposite.
+        UnityAds.setUserOptOut(!consent)
         log("Privacy consent override set to \(consent)")
     }
 
